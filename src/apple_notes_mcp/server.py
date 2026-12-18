@@ -220,8 +220,10 @@ def get_note(note_id: int) -> NoteDetail:
     Embedded attachments are rendered in place: tables appear inline as
     Markdown (and also come back structured in `tables`), links as their
     URL, and files as [kind: name]. Hashtags and mentions come back in
-    `hashtags` and `mentions`. Password-protected notes return metadata
-    only (their bodies are encrypted by Notes)."""
+    `hashtags` and `mentions`. Local-store reads show - [x] and - [ ]
+    inline and return read-only `checklist_items` with text and checked
+    state in document order. The scripting fallback lacks checkbox state.
+    Password-protected notes return metadata only."""
     detail = _require_bridge().get_note(note_id)
     if detail is None:
         raise ValueError(f"No note with id {note_id}")
@@ -321,6 +323,9 @@ def get_selected_notes(limit: int = 25) -> SelectionResult:
 
     Use this when the user refers to what they're looking at — "this
     note", "the note I have open", "summarize what's on screen".
+
+    Local-store reads include the same read-only `checklist_items` and
+    inline checkbox markers as get_note.
 
     Returns count (how many are selected) alongside the notes actually
     included, so a selection larger than limit is visible rather than

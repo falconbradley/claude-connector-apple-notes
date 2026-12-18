@@ -15,10 +15,10 @@ Sibling project: [claude-connector-apple-mail](https://github.com/falconbradley/
 | `get_stats` | Total notes, pinned, trashed, password-protected, folder and account counts |
 | `list_folders` | Every account/folder with note counts |
 | `search_notes` | Rich search: free text over titles, snippets, **and full body text**; folder, date range, pinned, hashtag/mention. Every result includes clickable open-in-Notes links |
-| `get_note` | Full note with extracted plain-text body and metadata |
+| `get_note` | Full note with body, checklist items and their checked states, and metadata |
 | `get_note_link` | An `applenotes://` deep link + a clickable http link for the note |
 | `open_note_in_notes` | Open a note directly in Notes.app (for chat UIs that block custom URL schemes) |
-| `get_selected_notes` | The notes you currently have selected in Notes.app, with bodies — for "this note" / "what I'm looking at" |
+| `get_selected_notes` | The notes you currently have selected in Notes.app, with bodies and checklist items — for "this note" / "what I'm looking at" |
 | `list_note_attachments` | Everything embedded in a note: images, PDFs, scans, drawings, tables, links — with on-disk paths |
 | `get_attachment` | One attachment by id, including its file path on disk |
 | `read_table` | A table embedded in a note, as structured rows and as Markdown |
@@ -136,13 +136,20 @@ The same mechanism also carries dividers (`---`) and inline calculation results,
 
 **A real hashtag or mention only exists if it was typed in Notes.app.** Text that merely looks like `#tag` is ordinary text: writing `#alpha` through the scripting interface produces no hashtag token at all (verified — zero `ICHashtag` rows and no attribute-run reference resulted). So this is a read-only feature, like checklists and tables, and `list_tags` will not show tags that were never tokenised.
 
-### Checklists are read-only, and the write tools know it
+### Read-only checklists
 
-Notes stores checkbox state only in its own binary body format. Its AppleScript/JXA interface cannot represent it in **either** direction: reading a checklist note's `body` yields plain `<ul><li>` with no checked attribute, and writing `<ul class="checklist"><li checked>` back produces an ordinary bulleted list.
+With Full Disk Access, `get_note` and `get_selected_notes` show completed items as `- [x]` and open items as `- [ ]` in `body_text`. Each note also includes `checklist_items` in document order. Here is a packing list example.
 
-So any body rewrite silently converts checkboxes to bullets and erases which items were done. Rather than let that happen, `append_to_note` and `update_note` detect checklists through the fast path and **refuse**, explaining why. This refusal cannot be overridden — edit such notes in Notes.app.
+```json
+[
+  {"text": "Pack socks", "checked": true},
+  {"text": "Bring passport", "checked": false}
+]
+```
 
-`get_note` reports `has_checklist` so you can tell in advance.
+Blank items are omitted. The `has_checklist` flag still detects an empty checklist. The AppleScript fallback cannot read checkbox state, so its empty item list cannot tell you whether the note contains a checklist.
+
+AppleScript turns checkboxes into ordinary bullets when it rewrites a note. When the local store detects a checklist, `append_to_note` and `update_note` refuse to rewrite the note even with `force`. The scripting fallback cannot detect checklists or apply that protection. Use Notes.app to toggle or edit items.
 
 The same tools also refuse notes carrying very large attachments, since Notes.app inlines attachments as base64 when a body is rewritten (one note here produced an 11 MB body). That refusal *is* overridable with `force=true`, because it is a performance risk rather than data loss.
 
@@ -306,7 +313,7 @@ No test touches Notes.app or needs Full Disk Access: the store tests build a syn
 - [x] Rich text on write: bold, italic, strikethrough, monospace, links, bulleted and numbered lists (v0.4)
 - [x] Attachments (list, retrieve, resolve to files on disk)
 - [x] Link attachments expose their target URL
-- [ ] Checklists — *read* is implemented internally (`has_checklist`); rendering item text and state in `get_note` is next
+- [x] Read checklist text and checked states in `get_note` and `get_selected_notes`
 - [ ] ~~Checklists (toggle)~~ — **not possible.** Notes' scripting interface cannot represent checkbox state in either direction (verified both ways), so the write tools refuse checklist notes instead
 - [x] Tables (read as Markdown) — decoded from the gzipped CRDT payload in `ZMERGEABLEDATA1` (v0.5)
 - [ ] Tables (write) — would mean synthesising a CRDT document; not attempted

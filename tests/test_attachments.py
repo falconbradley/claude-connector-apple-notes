@@ -8,7 +8,7 @@ import pytest
 from apple_notes_mcp import applescript
 from apple_notes_mcp.hybrid import HybridBridge
 from apple_notes_mcp.notestore import NoteStore, _uti_kind
-from apple_notes_mcp.protobuf import has_checklist
+from apple_notes_mcp.protobuf import extract_checklist_states, has_checklist
 
 
 def _varint(v: int) -> bytes:
@@ -49,6 +49,20 @@ def _blob(
     for identifier, uti in attachments or []:
         info = _lf(1, identifier.encode()) + _lf(2, uti.encode())
         note += _lf(5, _vf(1, 1) + _lf(12, info))
+    return gzip.compress(_lf(2, _lf(3, note)))
+
+
+def _styled_blob(*runs: tuple[str, bool | None]) -> bytes:
+    """One run per (text, state), where None means ordinary text."""
+    note = _lf(2, "".join(text for text, _ in runs).encode())
+    for text, state in runs:
+        run = _vf(1, len(text.encode("utf-16-le")) // 2)
+        if state is not None:
+            checkbox = _lf(1, b"uuid") + (_vf(2, 1) if state else b"")
+            run += _lf(2, _vf(1, 103) + _lf(5, checkbox))
+        if text == "\ufffc":
+            run += _lf(12, _lf(1, b"ATT-IMG") + _lf(2, b"public.jpeg"))
+        note += _lf(5, run)
     return gzip.compress(_lf(2, _lf(3, note)))
 
 
@@ -106,7 +120,14 @@ def store(tmp_path):
     )
     con.execute(
         "INSERT INTO ZICNOTEDATA VALUES (101, ?)",
-        (_blob("Packing list\nsocks", checklist_done=False),),
+        (_styled_blob(
+            ("Packing 🧳\n", None),
+            ("Pack ", None), ("socks\n", True),
+            ("Pack socks\n", None),
+            ("Pack socks\n", False),
+            ("  \n", False),
+            ("Tickets\u2028and ID", True),
+        ),),
     )
     con.commit()
     con.close()
@@ -223,6 +244,62 @@ def test_store_flags_checklist_notes(patched_store):
     assert patched_store.note_has_checklist(11) is True
     assert patched_store.note_has_checklist(10) is False
     assert patched_store.get_note(11).has_checklist is True
+
+
+def test_checklist_items_and_inline_markers(patched_store):
+    detail = patched_store.get_note(11)
+    assert detail.body_text == (
+        "Packing 🧳\n- [x] Pack socks\nPack socks\n- [ ] Pack socks\n  \n"
+        "- [x] Tickets\nand ID"
+    )
+    assert detail.model_dump()["checklist_items"] == [
+        {"text": "Pack socks", "checked": True},
+        {"text": "Pack socks", "checked": False},
+        {"text": "Tickets\nand ID", "checked": True},
+    ]
+    assert patched_store.get_note(10).checklist_items == []
+
+
+def test_checklist_uses_rendered_attachments(store):
+    notes, root = store
+    blob = _styled_blob(("Photos\n", None), ("Send ", False), ("\ufffc", None))
+    with sqlite3.connect(root / "NoteStore.sqlite") as con:
+        con.execute("UPDATE ZICNOTEDATA SET ZDATA=? WHERE Z_PK=100", (blob,))
+    detail = notes.get_note(10)
+    assert detail.body_text == "Photos\n- [ ] Send [image: beach.jpeg]"
+    assert detail.checklist_items[0].text == "Send [image: beach.jpeg]"
+
+
+def test_checklist_run_spanning_paragraphs():
+    blob = _blob("a\nb", checklist_done=False)
+    assert extract_checklist_states(blob, ["a", "b"]) == {0: False, 1: False}
+
+
+def test_checklist_offsets_use_utf16():
+    # A one-character item exposes even a one-unit offset error.
+    blob = _styled_blob(("🧳\n", None), ("x", True))
+    assert extract_checklist_states(blob, ["🧳", "x"]) == {1: True}
+
+
+def test_malformed_checklist_preserves_text_and_write_guard(store):
+    notes, root = store
+    # The checklist exists, but its done flag is a truncated varint.
+    style = _lf(5, b"\x10\x80")
+    note = _lf(2, b"Buy milk") + _lf(5, _vf(1, 8) + _lf(2, style))
+    blob = gzip.compress(_lf(2, _lf(3, note)))
+    with sqlite3.connect(root / "NoteStore.sqlite") as con:
+        con.execute("UPDATE ZICNOTEDATA SET ZDATA=? WHERE Z_PK=101", (blob,))
+    detail = notes.get_note(11)
+    assert detail.body_text == "Buy milk"
+    assert detail.checklist_items == []
+    assert detail.has_checklist and notes.note_has_checklist(11)
+
+
+def test_selected_notes_include_checklists(bridge, monkeypatch):
+    monkeypatch.setattr(applescript, "get_selection", lambda: ["x-coredata://T/ICNote/p11"])
+    selection = bridge.selected_notes()
+    assert selection.notes[0].checklist_items == bridge.get_note(11).checklist_items
+    assert selection.notes[0].checklist_items[0].checked is True
 
 
 # ---------------------------------------------------------------------------

@@ -12,10 +12,8 @@ it is a protobuf message (Apple's private "versioned document" format):
 
 Only the wire format is implemented here (varint / fixed / length-
 delimited framing); no .proto schema is required. We navigate the known
-field path 2 -> 3 -> 2 to extract the plain text. Formatting attribute
-runs are intentionally ignored in v0.1 — the note text field already
-contains the complete text content, including table/attachment
-placeholder characters (U+FFFC), which we tidy up.
+field path 2 -> 3 -> 2 to extract the plain text. Attribute runs supply
+checkbox states and the identities of embedded objects (U+FFFC).
 """
 
 from __future__ import annotations
@@ -89,32 +87,35 @@ def _first_length_field(buf: bytes, field_number: int) -> Optional[bytes]:
     return None
 
 
-def extract_note_text(
-    zdata: bytes, attachment_placeholder: str = "\n[attachment]\n"
-) -> Optional[str]:
-    """Extract plain text from a raw ZICNOTEDATA.ZDATA blob.
-
-    Returns None if the blob cannot be decoded (e.g. encrypted note —
-    those carry a crypto tag and don't gunzip).
-    """
+def _note_payload(zdata: bytes) -> Optional[bytes]:
+    """Unwrap a compressed document, leaving its attribute runs intact."""
     if not zdata:
         return None
     try:
-        raw = zlib.decompress(zdata, 47)  # 47 = auto-detect zlib/gzip wrapper
-    except zlib.error:
+        document = _first_length_field(zlib.decompress(zdata, 47), 2)
+        return _first_length_field(document, 3) if document is not None else None
+    except (zlib.error, ValueError):
+        return None
+
+
+def extract_raw_note_text(zdata: bytes) -> Optional[str]:
+    """Preserve paragraph boundaries and object placeholders for styled reads."""
+    note = _note_payload(zdata)
+    if note is None:
         return None
     try:
-        document = _first_length_field(raw, 2)
-        if document is None:
-            return None
-        note = _first_length_field(document, 3)
-        if note is None:
-            return None
         text = _first_length_field(note, 2)
-        if text is None:
-            return None
-        decoded = text.decode("utf-8", errors="replace")
+        return text.decode("utf-8", errors="replace") if text is not None else None
     except ValueError:
+        return None
+
+
+def extract_note_text(
+    zdata: bytes, attachment_placeholder: str = "\n[attachment]\n"
+) -> Optional[str]:
+    """Extract plain text, or None for encrypted or undecodable blobs."""
+    decoded = extract_raw_note_text(zdata)
+    if decoded is None:
         return None
     # U+FFFC marks embedded objects (tables, images, drawings, scans);
     # U+2028 is the line separator Notes uses inside paragraphs.
@@ -143,21 +144,15 @@ def has_checklist(zdata: bytes) -> bool:
     round-trip through scripting silently converts checkboxes to bullets
     and loses every done-state; callers use this to refuse that write.
     """
-    if not zdata:
+    note = _note_payload(zdata)
+    if note is None:
         return False
     try:
-        raw = zlib.decompress(zdata, 47)
-        document = _first_length_field(raw, 2)
-        if document is None:
-            return False
-        note = _first_length_field(document, 3)
-        if note is None:
-            return False
         for style in _iter_paragraph_styles(note):
             for f3, w3, _ in iter_fields(style):
                 if f3 == 5 and w3 == _LENGTH:  # checklist submessage
                     return True
-    except (zlib.error, ValueError):
+    except ValueError:
         return False
     return False
 
@@ -171,16 +166,10 @@ def extract_attachment_refs(zdata: bytes) -> list[Tuple[str, Optional[str]]]:
     ids, which do not follow document order once a note has been edited.
     """
     refs: list[Tuple[str, Optional[str]]] = []
-    if not zdata:
+    note = _note_payload(zdata)
+    if note is None:
         return refs
     try:
-        raw = zlib.decompress(zdata, 47)
-        document = _first_length_field(raw, 2)
-        if document is None:
-            return refs
-        note = _first_length_field(document, 3)
-        if note is None:
-            return refs
         for field, wire, payload in iter_fields(note):
             if field != 5 or wire != _LENGTH:      # attribute_run
                 continue
@@ -195,6 +184,57 @@ def extract_attachment_refs(zdata: bytes) -> list[Tuple[str, Optional[str]]]:
                         uti = p3.decode("utf-8", "replace")
                 if identifier:
                     refs.append((identifier, uti))
-    except (zlib.error, ValueError):
+    except ValueError:
         return refs
     return refs
+
+
+def _checklist_spans(note: bytes) -> Iterator[tuple[int, int, bool]]:
+    """Yield checkbox runs as half-open ranges in Notes' UTF-16 offsets."""
+    offset = 0
+    for field, wire, run in iter_fields(note):
+        if field != 5 or wire != _LENGTH:
+            continue
+        length = 0
+        checklist = None
+        for key, kind, value in iter_fields(run):
+            if key == 1 and kind == _VARINT:
+                length = _read_varint(value, 0)[0]
+            elif key == 2 and kind == _LENGTH:
+                checklist = _first_length_field(value, 5)
+        if checklist is not None and length:
+            checked = False  # the default false value can be omitted
+            for key, kind, value in iter_fields(checklist):
+                if key == 2 and kind == _VARINT:
+                    checked = bool(_read_varint(value, 0)[0])
+            yield offset, offset + length, checked
+        offset += length
+
+
+def extract_checklist_states(zdata: bytes, paragraphs: list[str]) -> dict[int, bool]:
+    """Map raw paragraph indices to checked states before expanding attachments.
+
+    Formatting can split an item across runs. Walk both sequences in order
+    so a long checklist takes linear time, even with repeated item text.
+    """
+    note = _note_payload(zdata)
+    if note is None:
+        return {}
+    states = {}
+    try:
+        spans = _checklist_spans(note)
+        span = next(spans, None)
+        start = 0
+        for index, line in enumerate(paragraphs):
+            while span and span[1] <= start:
+                span = next(spans, None)
+            if span is None:
+                break
+            end = start + len(line.encode("utf-16-le")) // 2
+            if span[0] < end and line.strip():
+                states[index] = span[2]
+            start = end + 1  # newline
+    except ValueError:
+        # Bad style data must not prevent a plain-text read.
+        return {}
+    return states

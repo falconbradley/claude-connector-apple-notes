@@ -3,6 +3,15 @@
 All notable changes to this project are documented here.
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] — 2026-12-17
+
+### Added
+
+- **Read Apple Notes checklists.** With Full Disk Access, `get_note` and
+  `get_selected_notes` show `- [x]` and `- [ ]` in the note body and return
+  `checklist_items` in document order. Each item includes its text and a
+  `checked` boolean. Editing and toggling checkboxes still require Notes.app.
+
 ## [0.6.2] — 2026-10-06
 
 ### Changed

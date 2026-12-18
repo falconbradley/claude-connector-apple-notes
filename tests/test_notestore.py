@@ -194,6 +194,7 @@ def test_get_note_password_protected(store):
     detail = store.get_note(13)
     assert detail.body_text is None
     assert "password" in detail.body_unavailable_reason
+    assert detail.checklist_items == []
 
 
 def test_get_note_missing(store):

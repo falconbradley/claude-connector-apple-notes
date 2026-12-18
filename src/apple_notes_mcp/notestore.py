@@ -42,6 +42,7 @@ from typing import Any, Optional
 
 from .models import (
     Attachment,
+    ChecklistItem,
     Folder,
     NoteDetail,
     NotesStats,
@@ -50,7 +51,13 @@ from .models import (
     Table,
     Tag,
 )
-from .protobuf import extract_attachment_refs, extract_note_text, has_checklist
+from .protobuf import (
+    extract_attachment_refs,
+    extract_checklist_states,
+    extract_note_text,
+    extract_raw_note_text,
+    has_checklist,
+)
 from .tables import decode_table, table_to_markdown
 
 logger = logging.getLogger("apple_notes_mcp.notestore")
@@ -131,6 +138,29 @@ def _cd_date(value: Optional[float]) -> Optional[datetime]:
         return _CORE_DATA_EPOCH + timedelta(seconds=float(value))
     except (OverflowError, ValueError):
         return None
+
+
+def _render_body(
+    body: str, zdata: bytes, has_checklist: bool, renderings: list[str]
+) -> tuple[str, list[ChecklistItem]]:
+    """Resolve checkbox positions before replacing objects or soft line breaks."""
+    paragraphs = body.split("\n")
+    states = (
+        extract_checklist_states(zdata, paragraphs)
+        if has_checklist else {}
+    )
+    items = []
+    objects = iter(renderings)
+    for index, line in enumerate(paragraphs):
+        line = line.replace("\u2028", "\n")
+        if "\ufffc" in line:
+            line = re.sub("\ufffc", lambda _: next(objects, "[attachment]"), line)
+        if index in states:
+            checked = states[index]
+            items.append(ChecklistItem(text=line.strip(), checked=checked))
+            line = ("- [x] " if checked else "- [ ] ") + line
+        paragraphs[index] = line
+    return "\n".join(paragraphs), items
 
 
 class NoteStoreError(RuntimeError):
@@ -537,7 +567,7 @@ class NoteStore:
             zdata = blob_row["ZDATA"]
             # Keep the raw placeholders so each one can be replaced with
             # the attachment it actually refers to, in document order.
-            body = extract_note_text(zdata, attachment_placeholder="\ufffc")
+            body = extract_raw_note_text(zdata)
             detail.has_checklist = has_checklist(zdata)
             if body is not None:
                 refs = extract_attachment_refs(zdata)
@@ -550,9 +580,9 @@ class NoteStore:
                     if text not in bucket:
                         bucket.append(text)
                 detail.hashtags, detail.mentions = seen_tags, seen_mentions
-                for rendering in renderings:
-                    body = body.replace("\ufffc", rendering, 1)
-                body = body.replace("\ufffc", "[attachment]")
+                body, detail.checklist_items = _render_body(
+                    body, zdata, detail.has_checklist, renderings
+                )
             detail.body_text = body
             if detail.body_text is None:
                 detail.body_unavailable_reason = "body could not be decoded"

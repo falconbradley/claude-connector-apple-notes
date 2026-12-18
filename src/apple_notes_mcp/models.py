@@ -35,6 +35,12 @@ class NoteSummary(BaseModel):
     open_link: Optional[str] = None
 
 
+class ChecklistItem(BaseModel):
+    """One nonempty checklist paragraph in document order."""
+    text: str
+    checked: bool
+
+
 class NoteDetail(NoteSummary):
     """Full note with extracted plain-text body."""
     body_text: Optional[str] = None
@@ -50,6 +56,7 @@ class NoteDetail(NoteSummary):
     # True when the note contains checkboxes. Their state exists only in
     # the local store, so the write tools refuse to rewrite such a note.
     has_checklist: bool = False
+    checklist_items: list[ChecklistItem] = []
 
 
 class SearchResult(BaseModel):
